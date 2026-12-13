@@ -11,6 +11,12 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <Product>ISO Creator</Product>
     <Version>1.1.0</Version>
+    <ApplicationIcon>disc.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="disc.ico" LogicalName="ISOCreator.disc.ico" />
+    <EmbeddedResource Include="header.png" LogicalName="ISOCreator.header.png" />
+  </ItemGroup>
 
 </Project>

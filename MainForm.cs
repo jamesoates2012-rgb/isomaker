@@ -53,8 +53,28 @@ public sealed class MainForm : Form
         Text = $"ISO Creator v{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
         Font = new Font("Segoe UI", 10f);
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(580, 480);
-        MinimumSize = new Size(460, 380);
+        ClientSize = new Size(580, 620);
+        MinimumSize = new Size(460, 520);
+
+        var assembly = typeof(MainForm).Assembly;
+        using (Stream? iconStream = assembly.GetManifestResourceStream("ISOCreator.disc.ico"))
+            if (iconStream != null) Icon = new Icon(iconStream);
+
+        // Title graphic across the top (white background, matches the artwork).
+        var header = new PictureBox
+        {
+            Dock = DockStyle.Top, Height = 140, SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Color.White, Margin = Padding.Empty,
+        };
+        using (Stream? headerStream = assembly.GetManifestResourceStream("ISOCreator.header.png"))
+        {
+            if (headerStream != null)
+            {
+                var buffer = new MemoryStream(); // Image.FromStream needs its stream kept open.
+                headerStream.CopyTo(buffer);
+                header.Image = Image.FromStream(buffer);
+            }
+        }
         AllowDrop = true;
 
         list.Columns.Add("Name", 300);
@@ -102,7 +122,8 @@ public sealed class MainForm : Form
         main.Controls.Add(progressRow, 0, 3);
         main.Controls.Add(statusLabel, 0, 4);
         main.Controls.Add(createButton, 0, 5);
-        Controls.Add(main);
+        Controls.Add(main);   // Fill: added first so the header docks above it.
+        Controls.Add(header);
 
         foreach (Control c in new Control[] { this, dropArea, list, hint })
         {
