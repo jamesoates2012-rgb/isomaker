@@ -49,7 +49,8 @@ public sealed class MainForm : Form
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96f, 96f);
         AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "ISO Creator";
+        Version version = typeof(MainForm).Assembly.GetName().Version ?? new Version(1, 0, 0);
+        Text = $"ISO Creator v{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
         Font = new Font("Segoe UI", 10f);
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(580, 480);
