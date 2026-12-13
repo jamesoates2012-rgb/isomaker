@@ -1,19 +1,28 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 
 namespace ISOCreator;
 
-/// <summary>Progress report: Percent is 0-100, or -1 when the amount of work is unknown.</summary>
+/// <summary>Progress report: Percent is 0-100 for the whole job, or -1 while the amount of work is unknown.</summary>
 internal readonly record struct IsoProgress(string Status, int Percent);
 
 /// <summary>Builds ISO images with IMAPI2, the disc-image engine built into Windows.</summary>
 internal static class IsoBuilder
 {
     private const int FsIso9660 = 1, FsJoliet = 2, FsUdf = 4;
-    private const int MediaTypeDisk = 12;              // IMAPI_MEDIA_TYPE_DISK: no disc size limit
+    private const int MediaTypeDisk = 12;                  // IMAPI_MEDIA_TYPE_DISK: no disc size limit
     private const long Iso9660MaxFileSize = uint.MaxValue; // ISO9660 can't hold files of 4 GB or more
     private const int MaxVolumeLabelLength = 16;
+
+    // Share of the progress bar given to adding files; the rest is writing the ISO.
+    private const int AddingPercent = 10;
+
+    /// <summary>A file or folder to put in the image. SourceFile is null for folders.</summary>
+    private sealed record Entry(string IsoPath, string? SourceFile, long Size);
 
     public static void Build(IReadOnlyList<string> paths, string volumeLabel, string outputPath,
         IProgress<IsoProgress> progress, CancellationToken ct)
@@ -23,13 +32,14 @@ internal static class IsoBuilder
 
         object? fsiObj = null, rootObj = null, resultObj = null;
         IStream? image = null;
-        var fileStreams = new List<IStream>();
         bool writing = false;
 
         try
         {
-            progress.Report(new("Checking files…", -1));
-            bool hasHugeFile = paths.Any(ContainsHugeFile);
+            progress.Report(new("Scanning files…", -1));
+            List<Entry> entries = Collect(paths, ct);
+            int fileCount = entries.Count(e => e.SourceFile != null);
+            bool hasHugeFile = entries.Any(e => e.Size > Iso9660MaxFileSize);
 
             fsiObj = Activator.CreateInstance(type)!;
             dynamic fsi = fsiObj;
@@ -42,33 +52,46 @@ internal static class IsoBuilder
             rootObj = fsi.Root;
             dynamic root = rootObj;
 
-            foreach (string path in paths)
+            // Adding entries one by one is far faster than IMAPI's own AddTree,
+            // and lets us report real progress.
+            int added = 0, lastPercent = -1;
+            foreach (Entry entry in entries)
             {
                 ct.ThrowIfCancellationRequested();
-                string name = Path.GetFileName(path);
-                progress.Report(new($"Adding {name}…", -1));
-
-                if (Directory.Exists(path))
+                if (entry.SourceFile == null)
                 {
-                    root.AddTree(path, true);
+                    root.AddDirectory(entry.IsoPath);
+                    continue;
                 }
-                else
+
+                IStream stream = OpenFileStream(entry.SourceFile);
+                try
                 {
-                    IStream stream = OpenFileStream(path);
-                    fileStreams.Add(stream);
-                    root.AddFile(name, stream);
+                    root.AddFile(entry.IsoPath, stream);
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(stream); // IMAPI keeps its own reference
+                }
+
+                added++;
+                int percent = fileCount == 0 ? AddingPercent : added * AddingPercent / fileCount;
+                if (percent != lastPercent || added == fileCount || added % 250 == 0)
+                {
+                    lastPercent = percent;
+                    progress.Report(new($"Adding files… {added:N0} of {fileCount:N0}", percent));
                 }
             }
 
             ct.ThrowIfCancellationRequested();
-            progress.Report(new("Preparing image…", -1));
+            progress.Report(new("Preparing image…", AddingPercent));
             resultObj = fsi.CreateResultImage();
             dynamic result = resultObj;
             long totalBytes = (long)(int)result.TotalBlocks * (int)result.BlockSize;
             image = (IStream)result.ImageStream;
 
             writing = true;
-            CopyToFile(image, outputPath, totalBytes, progress, ct);
+            WriteImage(image, outputPath, totalBytes, progress, ct);
             progress.Report(new("Done", 100));
         }
         catch
@@ -80,57 +103,146 @@ internal static class IsoBuilder
         {
             Release(image);
             Release(resultObj);
-            foreach (var s in fileStreams) Release(s);
             Release(rootObj);
             Release(fsiObj);
         }
     }
 
-    private static void CopyToFile(IStream image, string outputPath, long totalBytes,
+    /// <summary>Lists everything to add, folders before their contents.</summary>
+    private static List<Entry> Collect(IReadOnlyList<string> paths, CancellationToken ct)
+    {
+        var entries = new List<Entry>();
+        foreach (string path in paths)
+        {
+            string name = Path.GetFileName(path);
+            if (Directory.Exists(path))
+            {
+                entries.Add(new(name, null, 0));
+                CollectFolder(new DirectoryInfo(path), name, entries, ct);
+            }
+            else
+            {
+                entries.Add(new(name, path, new FileInfo(path).Length));
+            }
+        }
+        return entries;
+    }
+
+    private static void CollectFolder(DirectoryInfo folder, string isoFolder, List<Entry> entries, CancellationToken ct)
+    {
+        // Include hidden and system files, as copying the folder would.
+        var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
+        foreach (FileSystemInfo info in folder.EnumerateFileSystemInfos("*", options))
+        {
+            ct.ThrowIfCancellationRequested();
+            string isoPath = isoFolder + "\\" + info.Name;
+            if (info is DirectoryInfo sub)
+            {
+                // Skip junctions and folder links: they can point back up the tree and loop forever.
+                if (sub.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                entries.Add(new(isoPath, null, 0));
+                CollectFolder(sub, isoPath, entries, ct);
+            }
+            else if (info is FileInfo file)
+            {
+                entries.Add(new(isoPath, file.FullName, file.Length));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies the image to disk. One thread pulls data from IMAPI (which reads the source files)
+    /// while another writes to the ISO, so reading and writing overlap.
+    /// </summary>
+    private static void WriteImage(IStream image, string outputPath, long totalBytes,
         IProgress<IsoProgress> progress, CancellationToken ct)
     {
-        byte[] buffer = new byte[1 << 20];
+        const int BufferSize = 4 << 20, BufferCount = 4;
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationToken token = linked.Token;
+        using var freeBuffers = new BlockingCollection<byte[]>(BufferCount);
+        using var fullBuffers = new BlockingCollection<(byte[] Buffer, int Length)>(BufferCount);
+        for (int i = 0; i < BufferCount; i++) freeBuffers.Add(new byte[BufferSize]);
+
+        using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            bufferSize: 0, FileOptions.SequentialScan);
+
+        var writer = Task.Run(() =>
+        {
+            try
+            {
+                long written = 0;
+                int lastPercent = -1;
+                var clock = Stopwatch.StartNew();
+                foreach (var (buffer, length) in fullBuffers.GetConsumingEnumerable(token))
+                {
+                    output.Write(buffer, 0, length);
+                    freeBuffers.Add(buffer, token);
+                    written += length;
+
+                    int percent = totalBytes > 0
+                        ? AddingPercent + (int)Math.Min(100 - AddingPercent, written * (100 - AddingPercent) / totalBytes)
+                        : -1;
+                    if (percent != lastPercent)
+                    {
+                        lastPercent = percent;
+                        progress.Report(new(WritingStatus(written, totalBytes, clock.Elapsed), percent));
+                    }
+                }
+            }
+            catch
+            {
+                linked.Cancel(); // stop the reader too
+                throw;
+            }
+        }, token);
+
+        Exception? readError = null;
         IntPtr bytesReadPtr = Marshal.AllocHGlobal(sizeof(int));
         try
         {
-            using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20);
-            long written = 0;
-            int lastPercent = -1;
             while (true)
             {
-                ct.ThrowIfCancellationRequested();
+                byte[] buffer = freeBuffers.Take(token);
                 image.Read(buffer, buffer.Length, bytesReadPtr);
                 int read = Marshal.ReadInt32(bytesReadPtr);
                 if (read <= 0) break;
-                output.Write(buffer, 0, read);
-                written += read;
-
-                int percent = totalBytes > 0 ? (int)Math.Min(100, written * 100 / totalBytes) : -1;
-                if (percent != lastPercent)
-                {
-                    lastPercent = percent;
-                    progress.Report(new($"Writing ISO… {percent}%  ({FormatSize(written)} of {FormatSize(totalBytes)})", percent));
-                }
+                fullBuffers.Add((buffer, read), token);
             }
+        }
+        catch (Exception ex)
+        {
+            readError = ex;
+            linked.Cancel();
         }
         finally
         {
             Marshal.FreeHGlobal(bytesReadPtr);
+            fullBuffers.CompleteAdding();
         }
-    }
 
-    private static bool ContainsHugeFile(string path)
-    {
         try
         {
-            if (File.Exists(path)) return new FileInfo(path).Length > Iso9660MaxFileSize;
-            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
-            return new DirectoryInfo(path).EnumerateFiles("*", options).Any(f => f.Length > Iso9660MaxFileSize);
+            writer.GetAwaiter().GetResult(); // a write error (e.g. disk full) wins over the reader's cancellation
         }
-        catch
+        catch (OperationCanceledException) when (readError != null)
         {
-            return false;
         }
+        if (readError != null) ExceptionDispatchInfo.Throw(readError);
+    }
+
+    private static string WritingStatus(long written, long total, TimeSpan elapsed)
+    {
+        string text = $"Writing ISO… {FormatSize(written)} of {FormatSize(total)}";
+        if (written > 0 && elapsed.TotalSeconds >= 2)
+        {
+            double secondsLeft = elapsed.TotalSeconds * (total - written) / written;
+            text += secondsLeft < 60
+                ? $"  ·  about {Math.Max(1, (int)Math.Ceiling(secondsLeft))} s left"
+                : $"  ·  about {(int)Math.Ceiling(secondsLeft / 60)} min left";
+        }
+        return text;
     }
 
     // --- Names and paths ---------------------------------------------------
@@ -183,8 +295,17 @@ internal static class IsoBuilder
     private static extern IStream SHCreateStreamOnFileEx(string pszFile, uint grfMode, uint dwAttributes,
         [MarshalAs(UnmanagedType.Bool)] bool fCreate, IntPtr pstmTemplate);
 
-    private static IStream OpenFileStream(string path) =>
-        SHCreateStreamOnFileEx(path, StgmRead | StgmShareDenyWrite, FileAttributeNormal, false, IntPtr.Zero);
+    private static IStream OpenFileStream(string path)
+    {
+        try
+        {
+            return SHCreateStreamOnFileEx(path, StgmRead | StgmShareDenyWrite, FileAttributeNormal, false, IntPtr.Zero);
+        }
+        catch (Exception ex)
+        {
+            throw new IOException($"Couldn't open \"{path}\": {ex.Message}", ex);
+        }
+    }
 
     private static void Release(object? comObject)
     {

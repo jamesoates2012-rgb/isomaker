@@ -20,7 +20,12 @@ public sealed class MainForm : Form
     private readonly Label totalLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left, Text = "No items" };
     private readonly Button removeButton = new() { Text = "Remove", AutoSize = true };
     private readonly Button clearButton = new() { Text = "Clear", AutoSize = true };
-    private readonly ProgressBar progressBar = new() { Dock = DockStyle.Fill, Height = 18 };
+    private readonly ProgressBar progressBar = new() { Dock = DockStyle.Fill, Height = 22, Margin = new Padding(0, 3, 8, 3) };
+    private readonly Label percentLabel = new()
+    {
+        AutoSize = false, Width = 56, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight,
+        Font = new Font("Segoe UI", 11f, FontStyle.Bold), Text = "",
+    };
     private readonly Label statusLabel = new() { Dock = DockStyle.Fill, AutoSize = false, Height = 24, AutoEllipsis = true, Text = "Ready" };
     private readonly Button createButton = new()
     {
@@ -88,7 +93,12 @@ public sealed class MainForm : Form
         main.Controls.Add(nameRow, 0, 0);
         main.Controls.Add(dropArea, 0, 1);
         main.Controls.Add(buttonsRow, 0, 2);
-        main.Controls.Add(progressBar, 0, 3);
+        var progressRow = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
+        progressRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        progressRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 60));
+        progressRow.Controls.Add(progressBar, 0, 0);
+        progressRow.Controls.Add(percentLabel, 1, 0);
+        main.Controls.Add(progressRow, 0, 3);
         main.Controls.Add(statusLabel, 0, 4);
         main.Controls.Add(createButton, 0, 5);
         Controls.Add(main);
@@ -193,7 +203,7 @@ public sealed class MainForm : Form
     {
         try
         {
-            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
             return new DirectoryInfo(path).EnumerateFiles("*", options).Sum(f => f.Length);
         }
         catch
@@ -268,11 +278,13 @@ public sealed class MainForm : Form
             if (p.Percent < 0)
             {
                 progressBar.Style = ProgressBarStyle.Marquee;
+                percentLabel.Text = "";
             }
             else
             {
                 progressBar.Style = ProgressBarStyle.Continuous;
                 progressBar.Value = p.Percent;
+                percentLabel.Text = $"{p.Percent}%";
             }
         });
 
@@ -299,6 +311,7 @@ public sealed class MainForm : Form
             cts = null;
             progressBar.Style = ProgressBarStyle.Continuous;
             progressBar.Value = success ? 100 : 0;
+            percentLabel.Text = success ? "100%" : "";
             UpdateUi();
         }
 
